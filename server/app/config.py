@@ -1,5 +1,17 @@
 import os
 
+# .env overrides for the lists/maps below. Anything set there wins over the
+# fallback and only changes on `docker compose up -d farm celery`; the fallbacks
+# hot-reload on save, so prefer editing those mid-competition.
+def _env_list(name):
+    # "10.3.1.2,10.3.3.2" -> ['10.3.1.2', '10.3.3.2']
+    return [item.strip() for item in os.getenv(name, '').split(',') if item.strip()]
+
+def _env_map(name):
+    # "warung=8080,notes=9090" -> {'warung': '8080', 'notes': '9090'}
+    pairs = (item.split('=', 1) for item in os.getenv(name, '').split(',') if '=' in item)
+    return {key.strip(): value.strip() for key, value in pairs}
+
 def _get_teams():
     # TEAMS is a list of SERVICE IPs to attack (each IP = one team/service),
     # e.g. ['10.3.1.2', '10.3.3.2'].
@@ -8,16 +20,9 @@ def _get_teams():
     #   1) Edit the TEAMS list below (or the fallback list) and save the file.
     #      config.py is volume-mounted into the farm container and re-read on
     #      change, so this applies WITHOUT a restart.
-    #   2) If TEAMS_IPS is set in .env it takes precedence over the list below;
-    #      changing .env requires `docker compose up -d farm celery` to apply.
-    raw = os.getenv('TEAMS_IPS', '').strip()
-    if raw:
-        ips = [ip.strip() for ip in raw.split(',') if ip.strip()]
-        if ips:
-            return ips
-
+    #   2) If TEAMS_IPS is set in .env it takes precedence over the list below.
     # Warmup fallback: one service IP per team.
-    return [
+    return _env_list('TEAMS_IPS') or [
         '10.3.1.2',
         '10.3.3.2',
         '10.3.6.2',
@@ -28,41 +33,29 @@ def _get_teams():
     ]
 
 def _get_self_teams():
-    # Our own team's IP(s)/name(s). The farm client drops these from the target
-    # list, so a sploit is never run against ourselves.
-    #
-    # Override from .env as SELF_TEAM_IPS="10.3.2.2" (comma-separated, requires
-    # `docker compose up -d farm celery`); otherwise edit the fallback below,
-    # which hot-reloads on save.
-    raw = os.getenv('SELF_TEAM_IPS', '').strip()
-    if raw:
-        return [ip.strip() for ip in raw.split(',') if ip.strip()]
-
-    return []
+    # Our own team's IP(s)/name(s), e.g. ['10.3.2.2']. The farm client drops
+    # these from the target list, so a sploit is never run against ourselves.
+    # Matched against both the team name and its address. Override: SELF_TEAM_IPS.
+    return _env_list('SELF_TEAM_IPS') or []
 
 def _get_service_ports():
-    # Maps service name -> port. Sploits fetch this via /api/get_config
-    # and look themselves up by name, so ports rotate without a restart.
-    # e.g {'warung': 8080, 'notes': 9090, 'shop': 3000},
-    # 
-    # Override from .env as "warung=8080,notes=9090" (requires
-    # SERVICES_PORTS in compose.yml and `docker compose up -d farm celery`).
-    # Prefer editing the fallback below: it hot-reloads on save.
-    raw = os.getenv('SERVICES_PORTS', '').strip()
-    if raw:
-        ports = {}
-        for pair in raw.split(','):
-            if '=' in pair:
-                name, port = pair.split('=', 1)
-                ports[name.strip()] = port.strip()
-        if ports:
-            return ports
-
-    return {
+    # Services that share the team IP and differ by PORT: name -> port.
+    # Sploits select one with `--service <name>`. Override: SERVICES_PORTS.
+    return _env_map('SERVICES_PORTS') or {
         'warung': '8080',
         'notes':  '9090',
         'shop':   '3000',
     }
+
+def _get_service_hosts():
+    # Services that differ by ADDRESS instead: name -> last octet of that
+    # service's IP. For CTFs laid out as 10.3.X.Y (X = team, Y = service), so
+    # team '10.3.1.2' + {'notes': '3'} -> 10.3.1.3.
+    #
+    # Leave empty when services differ by port (see above). A name may appear in
+    # both maps, and then the address AND the port come from the config.
+    # Override: SERVICES_HOSTS.
+    return _env_map('SERVICES_HOSTS') or {}
 
 CONFIG = {
     'DEBUG': os.getenv('DEBUG') == '1',
@@ -70,6 +63,7 @@ CONFIG = {
     'TEAMS': _get_teams(),
     'SELF_TEAMS': _get_self_teams(),
     'SERVICE_PORTS': _get_service_ports(),
+    'SERVICE_HOSTS': _get_service_hosts(),
     'FLAG_FORMAT': r'polriCTF26\{[^}]+}',
 
     # 'SYSTEM_PROTOCOL': 'ructf_http',

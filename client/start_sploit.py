@@ -19,8 +19,9 @@ from urllib.parse import urljoin
 
 import requests
 
-from targets import (AttackResult, InvalidTargetError, WILDCARD, build_targets,
-                     format_result, format_summary, ERROR, FAILED, SKIPPED, SUCCESS, TIMEOUT)
+from targets import (AttackResult, InvalidTargetError, MODE_AUTO, SERVICE_MODES, WILDCARD,
+                     build_targets, format_result, format_summary,
+                     ERROR, FAILED, SKIPPED, SUCCESS, TIMEOUT)
 
 if sys.version_info < (3, 4):
     logging.critical('Support of Python < 3.4 is not implemented yet')
@@ -84,9 +85,15 @@ def parse_args():
                         help="Sploit executable (should take a victim's host as the first argument)")
     parser.add_argument('--service', metavar='SERVICE',
                         help='Attack exactly this service on every enemy team. Accepts a service '
-                             'name from SERVICE_PORTS in the farm config (e.g. "warung") or a raw '
-                             'port number (e.g. "8080"). The resolved port is passed to the sploit '
-                             'as the second argument and in $SPLOIT_TARGET_PORT')
+                             'name from SERVICE_PORTS / SERVICE_HOSTS in the farm config '
+                             '(e.g. "warung"), a raw port number (e.g. "8080"), or a raw last IP '
+                             'octet with --service-mode ip. The resolved port is passed to the '
+                             'sploit as the second argument and in $SPLOIT_TARGET_PORT')
+    parser.add_argument('--service-mode', metavar='MODE', choices=SERVICE_MODES, default=MODE_AUTO,
+                        help='How --service picks the service: "port" (every service shares the '
+                             'team IP, differs by port), "ip" (services differ by address, the '
+                             "team address's last octet is replaced), or \"auto\" (default: the "
+                             'farm config decides, falling back to a port number)')
     parser.add_argument('--server-url', metavar='URL', default='http://localhost:5137',
                         help='Server URL')
     parser.add_argument('--server-pass', metavar='PASS', default='',
@@ -591,7 +598,9 @@ def get_targets(args, config, attack_no):
     targets = build_targets(
         teams,
         service=args.service,
+        mode=args.service_mode,
         service_ports=config.get('SERVICE_PORTS'),
+        service_hosts=config.get('SERVICE_HOSTS'),
         self_teams=config.get('SELF_TEAMS'),
     )
 
@@ -604,9 +613,10 @@ def get_targets(args, config, attack_no):
         if attack_no <= args.verbose_attacks:
             logging.info('Exploit: {}'.format(os.path.basename(args.sploit)))
             if args.service is not None:
-                logging.info('Service: {} (from the farm config)'.format(
-                    targets[0].service or targets[0].port))
-            names = [item.endpoint for item in targets]
+                logging.info('Service: {} (addressed by {})'.format(
+                    targets[0].service or args.service,
+                    'port' if targets[0].port is not None else 'ip'))
+            names = [item.label for item in targets]
             if len(names) > PRINTED_TEAM_NAMES:
                 names = names[:PRINTED_TEAM_NAMES] + ['...']
             logging.info('Sploit will be run on {} teams: {}'.format(

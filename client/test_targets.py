@@ -20,17 +20,26 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import start_sploit
-from targets import (ERROR, FAILED, SKIPPED, SUCCESS, TIMEOUT, AttackResult,
-                     InvalidTargetError, Target, build_targets, format_result,
-                     format_summary, resolve_service_port, summarize)
+from targets import (ERROR, FAILED, MODE_IP, MODE_PORT, SKIPPED, SUCCESS, TIMEOUT,
+                     AttackResult, InvalidTargetError, Target, apply_service_host,
+                     build_targets, format_result, format_summary, resolve_service,
+                     resolve_service_host, resolve_service_port, summarize)
 
 # What /api/get_config serves, with synthetic values.
 FARM_CONFIG = {
     'TEAMS': ['10.3.1.2', '10.3.3.2', '10.3.6.2'],
     'SELF_TEAMS': ['10.3.3.2'],
     'SERVICE_PORTS': {'warung': '8080', 'notes': '9090'},
+    'SERVICE_HOSTS': {},
     'FLAG_FORMAT': r'testCTF\{[^}]+}',
 }
+
+# A farm whose services differ by address instead of by port: 10.3.<team>.<service>.
+IP_FARM_CONFIG = dict(
+    FARM_CONFIG,
+    SERVICE_PORTS={'warung': '8080'},
+    SERVICE_HOSTS={'notes': '3', 'shop': '4'},
+)
 
 FLAG_FORMAT = re.compile(FARM_CONFIG['FLAG_FORMAT'])
 
@@ -56,10 +65,11 @@ def make_sploit(tmpdir, source=SPLOIT_SOURCE):
     return path
 
 
-def make_args(sploit_path, service=None, **overrides):
+def make_args(sploit_path, service=None, service_mode='auto', **overrides):
     args = argparse.Namespace(
         sploit=sploit_path,
         service=service,
+        service_mode=service_mode,
         interpreter=sys.executable,
         not_per_team=False,
         distribute=None,
@@ -270,6 +280,111 @@ def test_service_resolution():
     assert resolve_service_port('warung', FARM_CONFIG['SERVICE_PORTS']) == ('warung', 8080)
     assert resolve_service_port('8080', FARM_CONFIG['SERVICE_PORTS']) == (None, 8080)
     assert resolve_service_port(' notes ', FARM_CONFIG['SERVICE_PORTS']) == ('notes', 9090)
+
+    assert resolve_service_host(None) == (None, None)
+    assert resolve_service_host('notes', IP_FARM_CONFIG['SERVICE_HOSTS']) == ('notes', 3)
+    assert resolve_service_host('7', IP_FARM_CONFIG['SERVICE_HOSTS']) == (None, 7)
+
+
+# IP mode: services differ by address, 10.3.<team>.<service>.
+def test_ip_mode_rewrites_the_last_octet():
+    ports, hosts = IP_FARM_CONFIG['SERVICE_PORTS'], IP_FARM_CONFIG['SERVICE_HOSTS']
+
+    targets = build_targets(['10.3.1.2', '10.3.6.2'], service='notes',
+                            service_ports=ports, service_hosts=hosts)
+    assert [(item.team, item.host, item.port) for item in targets] == [
+        ('10.3.1.2', '10.3.1.3', None),
+        ('10.3.6.2', '10.3.6.3', None),
+    ]
+    # The team is still identifiable next to the rewritten host.
+    assert targets[0].label == '10.3.1.2 10.3.1.3'
+
+    # A raw octet needs no config entry, but must be asked for explicitly.
+    raw = build_targets(['10.3.1.2'], service='4', mode=MODE_IP)
+    assert raw[0].host == '10.3.1.4'
+
+    # Port mode leaves the address alone; the two modes do not interfere.
+    by_port = build_targets(['10.3.1.2'], service='warung',
+                            service_ports=ports, service_hosts=hosts)
+    assert (by_port[0].host, by_port[0].port) == ('10.3.1.2', 8080)
+
+    assert apply_service_host('10.3.1.2', None) == '10.3.1.2'
+    assert apply_service_host('*', 3) == '*'
+
+
+# A service can be addressed by IP *and* port at once.
+def test_service_can_use_both_address_and_port():
+    targets = build_targets(['10.3.1.2'], service='api',
+                            service_ports={'api': '8080'}, service_hosts={'api': '5'})
+    assert targets[0].host == '10.3.1.5'
+    assert targets[0].port == 8080
+    assert targets[0].endpoint == '10.3.1.5:8080'
+
+
+# Explicitly forcing a mode overrides what the config would have chosen.
+def test_explicit_modes():
+    ports, hosts = IP_FARM_CONFIG['SERVICE_PORTS'], IP_FARM_CONFIG['SERVICE_HOSTS']
+
+    assert resolve_service('notes', MODE_IP, ports, hosts) == ('notes', None, 3)
+    assert resolve_service('8080', MODE_PORT, ports, hosts) == (None, 8080, None)
+
+    # "notes" is an IP-addressed service here, so port mode must reject it.
+    for service, mode in [('notes', MODE_PORT), ('warung', MODE_IP)]:
+        try:
+            resolve_service(service, mode, ports, hosts)
+        except InvalidTargetError:
+            continue
+        raise AssertionError('{!r} should have been rejected in {} mode'.format(service, mode))
+
+    try:
+        resolve_service('notes', 'sideways', ports, hosts)
+        raise AssertionError('an unknown mode should have been rejected')
+    except InvalidTargetError:
+        pass
+
+
+# IP mode still refuses to attack ourselves and rejects bad octets.
+def test_ip_mode_safety():
+    hosts = IP_FARM_CONFIG['SERVICE_HOSTS']
+
+    # Self-exclusion matches the TEAM address, not the rewritten service host.
+    targets = build_targets(FARM_CONFIG['TEAMS'], service='notes', service_hosts=hosts,
+                            self_teams=FARM_CONFIG['SELF_TEAMS'])
+    assert [item.host for item in targets] == ['10.3.1.3', '10.3.6.3']
+    assert '10.3.3.3' not in [item.host for item in targets]
+
+    for bad in ['0', '255', '256', '-1', 'nosuchservice']:
+        try:
+            build_targets(['10.3.1.2'], service=bad, mode=MODE_IP, service_hosts=hosts)
+        except InvalidTargetError:
+            continue
+        raise AssertionError('octet {!r} should have been rejected'.format(bad))
+
+    # A non-IPv4 team address cannot be rewritten.
+    try:
+        build_targets(['team1.ctf.local'], service='notes', mode=MODE_IP, service_hosts=hosts)
+        raise AssertionError('a hostname team address should have been rejected in ip mode')
+    except InvalidTargetError:
+        pass
+
+    # Two teams whose services collapse onto one host are still deduped.
+    assert len(build_targets(['10.3.1.2', '10.3.1.9'], service='notes',
+                             mode=MODE_IP, service_hosts=hosts)) == 1
+
+
+# The mode reaches build_targets from the farm config through the CLI.
+def test_ip_mode_from_farm_config():
+    args = make_args('sploit.py', service='shop')
+    targets = start_sploit.get_targets(args, IP_FARM_CONFIG, attack_no=1)
+
+    assert [(item.team, item.host) for item in targets] == [
+        ('10.3.1.2', '10.3.1.4'),
+        ('10.3.6.2', '10.3.6.4'),
+    ]
+
+    forced = make_args('sploit.py', service='9', service_mode=MODE_IP)
+    assert [item.host for item in start_sploit.get_targets(forced, IP_FARM_CONFIG, 1)] == [
+        '10.3.1.9', '10.3.6.9']
 
 
 # A sploit that hangs is killed and reported, not left running.
