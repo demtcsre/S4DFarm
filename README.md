@@ -1,4 +1,4 @@
-# S4DFarm — service-targeted edition
+# S4DFarm — service-targeted edition 
 
 ## 1. Overview
 
@@ -21,8 +21,9 @@ service on every enemy team — services addressed by **port** (`10.3.X.2:8080`)
 by **IP** (`10.3.X.Y`, Y = service id). Plus self-team exclusion, duplicate
 collapsing, target validation, and per-target SUCCESS/FAILED results.
 
-> For authorized CTF/lab targets only. Only addresses in `TEAMS` are ever touched —
-> there is no scanning or discovery.
+> This A&D CTF Farm was last used in PolriCTF 2026 Final, don't forget to change the config accordingly.
+> 
+> For authorized CTF/lab targets only. Only addresses in `TEAMS` are ever touched there is no scanning or discovery.
 
 ## 2. Requirements
 
@@ -127,7 +128,13 @@ UI: <http://localhost:5137>.
 
 ## 6. Creating an exploit
 
-Standalone executables — nothing to register. Put them in `client/`.
+Standalone executables — nothing to register. Start from the template:
+
+```bash
+cp client/spl_example.py client/spl_<SERVICE>.py
+```
+
+Fill in `attack()` and point `FLAG_RE` at your `FLAG_FORMAT`. The contract:
 
 1. Shebang first line: `#!/usr/bin/env python3` (or pass `--interpreter`).
 2. `sys.argv[1]` = victim host; with `--service`, `sys.argv[2]` = port. Also in the
@@ -135,25 +142,16 @@ Standalone executables — nothing to register. Put them in `client/`.
 3. Attack that **one** host and exit — never loop over teams.
 4. `print(flag, flush=True)`, one per line (the client checks your source flushes).
 5. Exit **0 on success, non-zero on failure** — this drives SUCCESS/FAILED.
+6. **Finish within the per-instance limit**, `--attack-period / ceil(targets /
+   --pool-size)` — the client kills anything slower. With the defaults (55 s, 50
+   targets per pool) that is ~55 s for one round of up to 50 teams. Keep your own
+   socket timeouts comfortably under it, as the template does.
 
-```python
-#!/usr/bin/env python3
-import os, re, sys, requests
+Test it by hand first — the farm only does what you can do yourself:
 
-HOST = sys.argv[1]
-PORT = sys.argv[2] if len(sys.argv) > 2 else os.getenv('SPLOIT_TARGET_PORT', '8080')
-
-try:
-    r = requests.get('http://{}:{}/vulnerable'.format(HOST, PORT), timeout=5)
-except requests.RequestException as e:
-    print('unreachable: {}'.format(e), flush=True)
-    sys.exit(1)                      # -> FAILED for this team only
-
-for flag in re.findall(r'<PLATFORM_FLAG_REGEX>', r.text):
-    print(flag, flush=True)
+```bash
+python3 client/spl_example.py <TARGET_IP> <SERVICE_PORT>
 ```
-
-Test it by hand first: `python3 <EXPLOIT_PATH> <TARGET_IP> <SERVICE_PORT>`
 
 ## 7. Running the exploit
 
@@ -185,11 +183,32 @@ POSTs flags. Celery then submits them every `SUBMIT_PERIOD`.
 Safety: `SELF_TEAMS` is matched on the **team** address before any IP rewrite, so
 list your base address once; `TEAMS` stays one address per team in both modes.
 
+### Round timing (`--attack-period`)
+
+One number drives the whole loop — seconds between rounds, default **55**:
+
+* it sets the **per-instance kill timeout**, `attack_period / ceil(targets /
+  pool_size)`. More teams than `--pool-size` means several waves per round, and
+  each sploit gets proportionally less time;
+* it must stay **below `FLAG_LIFETIME − SUBMIT_PERIOD − 5`**, or flags expire
+  before they can be submitted. The client warns at startup if it doesn't;
+* it should be **≤ the CTF round length**, so you hit every team each round.
+
+```bash
+python3 client/start_sploit.py client/spl_example.py --service warung --attack-period 30
+```
+
+Too short and slow exploits get killed mid-run (`TIMEOUT`, and the client reports
+`Total X% of instances ran out of time`); too long and you skip scoring rounds.
+Raise `--pool-size` before raising `--attack-period` if the problem is team count
+rather than a slow exploit. `--endless` disables the kill entirely and runs one
+attack only — for debugging, not for scoring.
+
 | Option | Default | Meaning |
 |---|---|---|
 | `--service` / `--service-mode` | — / `auto` | the target service and how it is addressed |
 | `--server-url` / `--server-pass` | `http://localhost:5137` / `''` | farm API |
-| `--attack-period N` | 55 s | seconds per round |
+| `--attack-period N` | 55 s | seconds per round; also sets the per-instance kill timeout (see above) |
 | `--pool-size N` | 50 | max concurrent processes |
 | `--distribute K/N` | — | run the Kth of N slices of the team list |
 | `-v N` / `-e` / `--interpreter` | 1 / off / auto | verbose rounds / endless / force interpreter |
