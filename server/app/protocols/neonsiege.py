@@ -1,4 +1,5 @@
 import logging
+import re
 
 import requests
 
@@ -10,8 +11,8 @@ TIMEOUT = 10
 
 # NeonSiege returns one verdict per submitted flag, e.g.
 #   {"submitFlagResults": [{"valid": false, "status": "STATUS_WRONG"}]}
-# Verdicts are matched against known markers; anything unrecognized is
-# treated as QUEUED and retried later.
+# Verdicts are matched against known markers as whole words, so 'own' does not
+# match 'down'; anything unrecognized is treated as QUEUED and retried later.
 REJECTED_MARKERS = [
     'wrong', 'bad', 'invalid', 'expired', 'duplicate', 'own', 'old',
     'unknown', 'not found', 'too old', 'already',
@@ -31,7 +32,8 @@ def _classify(result):
             logger.warning('Unknown checksystem verdict: %r', result)
             return FlagStatus.QUEUED
 
-        if any(marker in status for marker in REJECTED_MARKERS):
+        words = ' '.join(re.findall(r'[a-z]+', status))
+        if any(f' {marker} ' in f' {words} ' for marker in REJECTED_MARKERS):
             return FlagStatus.REJECTED
         if status in ACCEPTED_EXACT or 'accepted' in status or 'congrat' in status:
             return FlagStatus.ACCEPTED

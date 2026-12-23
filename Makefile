@@ -24,3 +24,4 @@ logs:
 .PHONY: test
 test:
 	python3 client/test_targets.py
+	python3 server/app/test_neonsiege.py
